@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Virtual env
+.venv/
+venv/
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Env/secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Generated audio / outputs
+outputs/
+*.wav
+*.mp3
+*.flac
+
+# Model caches / weights
+.cache/
+hf_cache/
+huggingface/
+models/
+*.onnx
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+
+# Logs/temp
+*.log
+tmp/
+temp/
+.gradio/
