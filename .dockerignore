@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+outputs
+*.wav
+*.log
+.gradio
+android
+hf_cache
+.cache
+models
+tests/__pycache__
