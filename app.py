@@ -2,30 +2,89 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import shutil
 import time
 import uuid
 from pathlib import Path
 
 import gradio as gr
+from starlette.responses import JSONResponse
 
-from src.config import APP_NAME, APP_TAGLINE, DEFAULT_TEXT
-from src.tts_engine import get_engine, synthesize_to_wav
+from src.config import APP_NAME, APP_TAGLINE, DEFAULT_LANGUAGE, DEFAULT_TEXT, MAX_TEXT_CHARS
+from src.language_registry import get_language, is_runtime_supported, list_languages
+from src.tts_engine import (
+    SUPPORTED_LANGUAGE_CODES,
+    _log_rss,
+    _rss_mb,
+    clear_engine_cache,
+    get_engine,
+    loaded_engine_codes,
+    synthesize_to_wav,
+)
+
+logger = logging.getLogger(__name__)
 
 
 OUTPUT_DIR = Path(__file__).parent / "outputs"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+TEMP_WAV_TTL_SECONDS = max(60, int(os.environ.get("VAANIX_TEMP_WAV_TTL_SECONDS", "3600")))
+TEMP_WAV_MAX_FILES = max(10, int(os.environ.get("VAANIX_TEMP_WAV_MAX_FILES", "200")))
 
-SAMPLES = [
-    "నమస్కారం, కస్టమర్ కేర్‌కు స్వాగతం. చెప్పండి, నేను మీకు ఎలా సహాయం చేయగలను?",
-    "మీ రీఫండ్ ఐదు పని దినాలలో మీ ఖాతాలో జమ అవుతుంది.",
-    "మీ ఫిర్యాదు నమోదు చేయబడింది. దయచేసి వేచి ఉండండి.",
-]
 
-# Load model once at startup
+def cleanup_old_wav_files(now: float | None = None) -> int:
+    """Remove old generated WAV files from OUTPUT_DIR. Returns count removed."""
+    now = now if now is not None else time.time()
+    removed = 0
+    try:
+        files = sorted(OUTPUT_DIR.glob("vaanix_*.wav"), key=lambda p: p.stat().st_mtime)
+        # Remove by age
+        for p in files:
+            try:
+                age = now - p.stat().st_mtime
+                if age >= TEMP_WAV_TTL_SECONDS:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+            except Exception:
+                pass
+        # Cap total count (remove oldest remaining)
+        remaining = sorted(OUTPUT_DIR.glob("vaanix_*.wav"), key=lambda p: p.stat().st_mtime)
+        if len(remaining) > TEMP_WAV_MAX_FILES:
+            for p in remaining[: len(remaining) - TEMP_WAV_MAX_FILES]:
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except Exception:
+                    pass
+    except Exception as e:
+        logger.warning("temp_wav_cleanup_failed: %s", e)
+    return removed
+
+SAMPLES_BY_LANG = {
+    "te-IN": [
+        "నమస్కారం, కస్టమర్ కేర్‌కు స్వాగతం. చెప్పండి, నేను మీకు ఎలా సహాయం చేయగలను?",
+        "మీ రీఫండ్ ఐదు పని దినాలలో మీ ఖాతాలో జమ అవుతుంది.",
+        "మీ ఫిర్యాదు నమోదు చేయబడింది. దయచేసి వేచి ఉండండి.",
+    ],
+    "hi-IN": [
+        "नमस्ते, कस्टमर केयर में आपका स्वागत है। बताइए, मैं आपकी क्या सहायता कर सकती हूँ?",
+        "आपका रिफ़ंड पाँच कार्यदिवसों में आपके खाते में आ जाएगा।",
+        "आपकी शिकायत दर्ज कर ली गई है। कृपया प्रतीक्षा कीजिए।",
+    ],
+    "en-IN": [
+        "Hello, welcome to customer care. How can I help you today?",
+        "Your refund will reach your account within five working days.",
+        "Your complaint has been registered. Please wait.",
+    ],
+}
+SAMPLES = SAMPLES_BY_LANG["te-IN"]
+
+# Load default (Telugu) model once at startup; other languages lazy-load on demand.
 STARTUP_ERROR = None
 try:
     _engine = get_engine()
+    _engine.ensure_loaded()
     MODEL_READY = True
 except Exception as e:
     _engine = None
@@ -38,26 +97,65 @@ def _count(text: str) -> str:
     return f"{n} / 500 characters"
 
 
-def generate_speech(text: str):
-    """Generate speech with UI state updates to prevent duplicate clicks."""
+def _language_choices():
+    choices = []
+    for lang in list_languages():
+        label = f"{lang.name} ({lang.code})"
+        if not is_runtime_supported(lang.code):
+            label += " — pending verification"
+        choices.append((label, lang.code))
+    return choices
+
+
+def _validate_request(text: str, language_code: str) -> tuple[str, str, object]:
+    """Server-side validation. Returns (text, language_code, lang). Raises ValueError on invalid input."""
+    language_code = (language_code or "").strip()
+    if language_code not in SUPPORTED_LANGUAGE_CODES:
+        raise ValueError(
+            f"Unsupported language code: {language_code or '<empty>'}. "
+            f"Supported languages: {', '.join(SUPPORTED_LANGUAGE_CODES)}"
+        )
+    lang = get_language(language_code)
+    if not is_runtime_supported(language_code):
+        raise ValueError(
+            f"{lang.name} ({lang.code}) is not yet verified for runtime synthesis."
+        )
     text = (text or "").strip()
-    if not MODEL_READY:
+    if not text:
+        raise ValueError(f"Please enter {lang.name} text to generate speech.")
+    if len(text) > MAX_TEXT_CHARS:
+        raise ValueError(f"Text is too long. Maximum {MAX_TEXT_CHARS} characters.")
+    return text, language_code, lang
+
+
+def generate_speech(text: str, language_code: str = DEFAULT_LANGUAGE):
+    """Generate speech with UI state updates to prevent duplicate clicks."""
+    # Opportunistic temp cleanup (cheap, bounded).
+    cleanup_old_wav_files()
+
+    try:
+        text, language_code, lang = _validate_request(text, language_code)
+    except ValueError as ve:
         yield (
-            gr.update(),
+            gr.update(value=None),
             gr.update(value=None, interactive=False),
-            gr.update(value="⚠️ The voice engine is unavailable right now. Please try again shortly."),
+            gr.update(value=str(ve)),
+            gr.update(interactive=True, value="Generate Speech"),
+        )
+        return
+    except Exception:
+        yield (
+            gr.update(value=None),
+            gr.update(value=None, interactive=False),
+            gr.update(value="Invalid request."),
             gr.update(interactive=True, value="Generate Speech"),
         )
         return
 
-    if not text:
-        yield (
-            gr.update(),
-            gr.update(value=None, interactive=False),
-            gr.update(value="Please enter Telugu text to generate speech."),
-            gr.update(interactive=True, value="Generate Speech"),
-        )
-        return
+    if not MODEL_READY:
+        # Allow model to be loaded lazily on first real request even if startup preload failed.
+        # But keep behavior clear.
+        pass
 
     # Loading state
     yield (
@@ -70,7 +168,7 @@ def generate_speech(text: str):
     out_path = OUTPUT_DIR / f"vaanix_{uuid.uuid4().hex[:10]}.wav"
     try:
         t0 = time.time()
-        wav_path, _sr = synthesize_to_wav(text, str(out_path))
+        wav_path, _sr = synthesize_to_wav(text, str(out_path), language_code=language_code)
         elapsed = time.time() - t0
         yield (
             gr.update(value=wav_path),
@@ -87,9 +185,19 @@ def generate_speech(text: str):
             gr.update(value=f"{ve}"),
             gr.update(interactive=True, value="Generate Speech"),
         )
+    except RuntimeError as re:
+        if out_path.exists():
+            out_path.unlink(missing_ok=True)
+        yield (
+            gr.update(value=None),
+            gr.update(value=None, interactive=False),
+            gr.update(value=str(re)),
+            gr.update(interactive=True, value="Generate Speech"),
+        )
     except Exception:
         if out_path.exists():
             out_path.unlink(missing_ok=True)
+        logger.exception("speech_generation_failed lang=%s", language_code)
         yield (
             gr.update(value=None),
             gr.update(value=None, interactive=False),
@@ -294,6 +402,35 @@ footer {display: none !important;}
 }
 .gradio-container .block {background: transparent !important;}
 
+/* Defensive textbox fix: keep main text input dark navy on all states/language switches */
+.gradio-container #vx-text,
+.gradio-container #vx-text > div,
+.gradio-container #vx-text label,
+.gradio-container #vx-text .input-container,
+.gradio-container #vx-text .wrap,
+.gradio-container #vx-text .form,
+.gradio-container #vx-text [class*="container"] {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+.gradio-container #vx-text textarea,
+.gradio-container #vx-text textarea:focus,
+.gradio-container #vx-text textarea:hover,
+.gradio-container #vx-text textarea:active,
+.gradio-container #vx-text textarea:disabled,
+.gradio-container #vx-text textarea[readonly] {
+  background-color: #0B1428 !important;
+  color: #FFFFFF !important;
+  -webkit-text-fill-color: #FFFFFF !important;
+  caret-color: #FFFFFF !important;
+  border: 1px solid #344365 !important;
+}
+.gradio-container #vx-text textarea::placeholder {
+  color: #AEBBD5 !important;
+  -webkit-text-fill-color: #AEBBD5 !important;
+  opacity: 1 !important;
+}
+
 /* Buttons */
 .vx-primary button, button.vx-primary, .gradio-container .primary {
   background: linear-gradient(135deg, var(--accent), var(--accent2)) !important;
@@ -450,6 +587,159 @@ footer {display: none !important;}
   .vx-primary, .vx-primary button, .vx-download-full, .vx-download-full button, .vx-download-full a,
   button.vx-primary, .gradio-container .primary {width: 100% !important; max-width: 100% !important; display: block !important;}
 }
+
+/* Dropdown - match original theme (Gradio 6.32.0) */
+.gradio-container [data-testid="dropdown"] input,
+.gradio-container [data-testid="dropdown"] .wrap,
+.gradio-container [data-testid="dropdown"] .secondary-wrap,
+.gradio-container [data-testid="dropdown"] .wrap-inner,
+.gradio-container input[role="combobox"][aria-label="Language"],
+.gradio-container .wrap.svelte-1xfsv4t,
+.gradio-container .secondary-wrap.svelte-1xfsv4t {
+  background-color: #0B1428 !important;
+  color: #FFFFFF !important;
+  -webkit-text-fill-color: #FFFFFF !important;
+  border-color: #344365 !important;
+}
+.gradio-container [data-testid="dropdown"] svg,
+.gradio-container .icon-wrap.svelte-1xfsv4t svg,
+.gradio-container .dropdown-arrow {
+  color: #C3CCE0 !important;
+  fill: #C3CCE0 !important;
+}
+/* Expanded menu container */
+.gradio-container .options.svelte-1ou0lab,
+.gradio-container div.options,
+.gradio-container [role="listbox"],
+.gradio-container ul.option-list,
+.gradio-container [data-testid="dropdown"] [role="listbox"] {
+  background-color: #0B1428 !important;
+  color: #FFFFFF !important;
+  border-color: #344365 !important;
+}
+/* All option items - cover Gradio 6 classes (item, option, bg-gray-100, dark:bg-gray-600, selected, active) */
+.gradio-container [role="option"],
+.gradio-container [data-testid="dropdown-option"],
+.gradio-container li.item,
+.gradio-container .options li,
+.gradio-container ul.option-list li,
+.gradio-container .item.svelte-1ou0lab,
+.gradio-container .bg-gray-100,
+.gradio-container .dark\:bg-gray-600 {
+  background-color: #0B1428 !important;
+  background: #0B1428 !important;
+  color: #FFFFFF !important;
+  -webkit-text-fill-color: #FFFFFF !important;
+}
+/* Hover/focus/active/selected states */
+.gradio-container [role="option"]:hover,
+.gradio-container [role="option"]:focus,
+.gradio-container [role="option"].active,
+.gradio-container [role="option"].selected,
+.gradio-container [data-testid="dropdown-option"]:hover,
+.gradio-container [data-testid="dropdown-option"].active,
+.gradio-container [data-testid="dropdown-option"].selected,
+.gradio-container li.item:hover,
+.gradio-container li.item.active,
+.gradio-container li.item.selected,
+.gradio-container .item.svelte-1ou0lab:hover,
+.gradio-container .item.svelte-1ou0lab.active,
+.gradio-container .item.svelte-1ou0lab.selected {
+  background-color: #24314f !important;
+  background: #24314f !important;
+  color: #FFFFFF !important;
+  -webkit-text-fill-color: #FFFFFF !important;
+}
+/* Ensure checkmark/icon in selected option is visible */
+.gradio-container [role="option"] svg,
+.gradio-container [data-testid="dropdown-option"] svg {
+  color: #c7beff !important;
+  fill: #c7beff !important;
+}
+"""
+
+
+def healthz_response():
+    # Lightweight health endpoint: MUST NOT load models.
+    rss = _rss_mb()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "app": APP_NAME,
+            "default_language": DEFAULT_LANGUAGE,
+            "supported_languages": list(SUPPORTED_LANGUAGE_CODES),
+            "model_ready": bool(MODEL_READY),
+            "loaded_engines": loaded_engine_codes(),
+            "espeak_ng_available": shutil.which("espeak-ng") is not None,
+            "rss_mb": rss,
+        }
+    )
+
+
+SHARE_JS = r"""
+async (audioVal) => {
+  const status = (msg) => msg;
+  try {
+    let src = '';
+    const audioEl = document.querySelector('[data-testid="audio"] audio, audio');
+    if (audioEl && audioEl.src) src = audioEl.src;
+    if (audioEl && !src && audioEl.currentSrc) src = audioEl.currentSrc;
+    if (!src) {
+      const dl = document.querySelector('a[data-testid="download-link"][href], a[download][href*="file="], a[download][href]');
+      if (dl && dl.href) src = dl.href;
+    }
+    if (!src && typeof audioVal === 'string') src = audioVal;
+    if (!src && audioVal && typeof audioVal === 'object') src = audioVal.url || audioVal.path || audioVal.data || '';
+    if (!src || src === window.location.href || src === 'about:blank') {
+      return status('No audio available to share yet. Generate speech first.');
+    }
+    if (src.startsWith('/')) src = window.location.origin + src;
+    if (src.startsWith('file://')) {
+      return status('Unable to share a local file path. Please download the WAV and share it manually.');
+    }
+
+    // Try native file sharing
+    if (navigator.canShare) {
+      try {
+        const resp = await fetch(src);
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const ext = (blob.type && blob.type.includes('mpeg')) ? 'mp3' : 'wav';
+          const file = new File([blob], `vaanix-audio.${ext}`, { type: blob.type || 'audio/wav' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: 'VaaniX Audio', text: 'Generated with VaaniX' });
+            return status('Audio shared successfully.');
+          }
+        }
+      } catch (e) {
+        // fall through to URL share/copy
+        if (e && e.name === 'AbortError') return status('Share cancelled.');
+      }
+    }
+    // Try URL share
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: 'VaaniX Audio', url: src });
+        return status('Audio link shared successfully.');
+      } catch (e) {
+        if (e && e.name === 'AbortError') return status('Share cancelled.');
+      }
+    }
+    // Fallback: copy URL
+    try {
+      await navigator.clipboard.writeText(src);
+      return status('Sharing not supported on this browser. Audio link copied to clipboard.');
+    } catch (e) {
+      // Last fallback
+      const ta = document.createElement('textarea');
+      ta.value = src; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+      return status('Sharing not supported on this browser. Audio link copied to clipboard.');
+    }
+  } catch (e) {
+    return status('Unable to share audio. You can download the WAV and share it manually.');
+  }
+}
 """
 
 
@@ -493,6 +783,12 @@ def build_app():
                 <div class="vx-section-title">Voice Studio</div>
                 <div class="vx-section-sub">Write or paste your Telugu text, pick a sample, and create studio-quality audio.</div>
                 """
+            )
+            language_input = gr.Dropdown(
+                label="Language",
+                choices=_language_choices(),
+                value=DEFAULT_LANGUAGE,
+                interactive=True,
             )
             text_input = gr.Textbox(
                 label="Telugu Text",
@@ -538,22 +834,56 @@ def build_app():
                 label="Generated Speech",
                 type="filepath",
                 interactive=False,
+                buttons=["download"],
             )
-            download_btn = gr.DownloadButton(
-                "Download WAV",
-                value=None,
-                variant="primary",
-                size="lg",
-                interactive=False,
-                elem_classes=["vx-primary", "vx-download-full"],
-            )
+            with gr.Row():
+                share_btn = gr.Button(
+                    "Share Audio",
+                    variant="secondary",
+                    elem_classes=["vx-secondary"],
+                )
+                download_btn = gr.DownloadButton(
+                    "Download WAV",
+                    value=None,
+                    variant="primary",
+                    size="lg",
+                    interactive=False,
+                    elem_classes=["vx-primary", "vx-download-full"],
+                )
 
         # Events
-        text_input.change(fn=_count, inputs=[text_input], outputs=[counter])
+        def _samples_for(lang_code):
+            samples = SAMPLES_BY_LANG.get(lang_code or DEFAULT_LANGUAGE, SAMPLES_BY_LANG[DEFAULT_LANGUAGE])
+            return samples
 
-        s1.click(fn=lambda: (SAMPLES[0], _count(SAMPLES[0])), outputs=[text_input, counter])
-        s2.click(fn=lambda: (SAMPLES[1], _count(SAMPLES[1])), outputs=[text_input, counter])
-        s3.click(fn=lambda: (SAMPLES[2], _count(SAMPLES[2])), outputs=[text_input, counter])
+        def _on_language_change(lang_code):
+            samples = _samples_for(lang_code)
+            labels = {
+                "te-IN": "Telugu Text",
+                "hi-IN": "Hindi Text",
+                "en-IN": "English Text",
+            }
+            placeholders = {
+                "te-IN": "మీ తెలుగు వచనాన్ని ఇక్కడ టైప్ చేయండి...",
+                "hi-IN": "अपना हिंदी पाठ यहाँ लिखें...",
+                "en-IN": "Type your English text here...",
+            }
+            label = labels.get(lang_code, labels[DEFAULT_LANGUAGE])
+            ph = placeholders.get(lang_code, placeholders[DEFAULT_LANGUAGE])
+            return (
+                gr.update(value=samples[0], placeholder=ph, label=label),
+                _count(samples[0]),
+                gr.update(value=samples[0][:42] + "…"),
+                gr.update(value=samples[1][:42] + "…"),
+                gr.update(value=samples[2][:42] + "…"),
+            )
+
+        text_input.change(fn=_count, inputs=[text_input], outputs=[counter])
+        language_input.change(fn=_on_language_change, inputs=[language_input], outputs=[text_input, counter, s1, s2, s3])
+
+        s1.click(fn=lambda lc: (_samples_for(lc)[0], _count(_samples_for(lc)[0])), inputs=[language_input], outputs=[text_input, counter])
+        s2.click(fn=lambda lc: (_samples_for(lc)[1], _count(_samples_for(lc)[1])), inputs=[language_input], outputs=[text_input, counter])
+        s3.click(fn=lambda lc: (_samples_for(lc)[2], _count(_samples_for(lc)[2])), inputs=[language_input], outputs=[text_input, counter])
 
         clear_btn.click(
             fn=lambda: ("", _count(""), None, gr.update(value=None, interactive=False), "Cleared. Ready for new text."),
@@ -562,20 +892,38 @@ def build_app():
 
         generate_btn.click(
             fn=generate_speech,
-            inputs=[text_input],
+            inputs=[text_input, language_input],
             outputs=[audio_out, download_btn, status, generate_btn],
         )
+
+        share_btn.click(
+            fn=None,
+            inputs=[audio_out],
+            outputs=[status],
+            js=SHARE_JS,
+        )
+
+    @demo.app.get("/healthz")
+    def healthz():
+        return healthz_response()
 
     return demo
 
 
 if __name__ == "__main__":
-    app = build_app()
+    import uvicorn
+    from fastapi import FastAPI
+
+    cleanup_old_wav_files()
+    demo = build_app()
+    demo.queue(default_concurrency_limit=1)
+
+    fastapi_app = FastAPI()
+
+    @fastapi_app.get("/healthz")
+    def _healthz():
+        return healthz_response()
+
+    app = gr.mount_gradio_app(fastapi_app, demo, path="/", css=CUSTOM_CSS)
     port = int(os.environ.get("PORT", 7860))
-    app.queue(default_concurrency_limit=1).launch(
-        server_name="0.0.0.0",
-        server_port=port,
-        share=False,
-        show_error=True,
-        css=CUSTOM_CSS,
-    )
+    uvicorn.run(app, host="0.0.0.0", port=port)
