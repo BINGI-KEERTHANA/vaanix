@@ -408,35 +408,21 @@ class VachikSpandaTTSEngine:
         keys = [np.zeros((1, 2, 0, 32), dtype=np.float32) for _ in range(3)]
         vals = [np.zeros((1, 2, 0, 32), dtype=np.float32) for _ in range(3)]
 
-        # Run in chunks for efficiency; decoder supports position + cache.
-        # We'll process the whole sequence at once if possible; some ONNX exports
-        # expect incremental. Try full-sequence first.
-        try:
-            feeds = {"expanded": expanded, "position": np.array(0, dtype=np.int64)}
+        # Stepwise decoding with KV cache. This matches the model's streaming
+        # design (attention_window=64) and avoids full-sequence cache mismatch.
+        all_feats = []
+        for pos in range(F):
+            chunk = expanded[:, pos : pos + 1, :]
+            feeds = {"expanded": chunk, "position": np.array(pos, dtype=np.int64)}
             for i in range(3):
                 feeds[f"key{i}"] = keys[i]
                 feeds[f"value{i}"] = vals[i]
             outs = self.decoder.run(None, feeds)
-            features = outs[0]  # [1,F,20]
-            return features[0]
-        except Exception:
-            # Fallback: step by step
-            all_feats = []
-            pos = 0
-            step = 1
-            while pos < F:
-                chunk = expanded[:, pos : pos + step, :]
-                feeds = {"expanded": chunk, "position": np.array(pos, dtype=np.int64)}
-                for i in range(3):
-                    feeds[f"key{i}"] = keys[i]
-                    feeds[f"value{i}"] = vals[i]
-                outs = self.decoder.run(None, feeds)
-                all_feats.append(outs[0])
-                for i in range(3):
-                    keys[i] = outs[1 + i * 2]
-                    vals[i] = outs[2 + i * 2]
-                pos += step
-            return np.concatenate(all_feats, axis=1)[0]
+            all_feats.append(outs[0])
+            for i in range(3):
+                keys[i] = outs[1 + i * 2]
+                vals[i] = outs[2 + i * 2]
+        return np.concatenate(all_feats, axis=1)[0]
 
     def _apply_feat_sharpen(self, features: np.ndarray) -> np.ndarray:
         # features: [F,20], feat_sharpen: [20]
@@ -454,18 +440,17 @@ class VachikSpandaTTSEngine:
         return f
 
     def _estimate_periods(self, features: np.ndarray) -> np.ndarray:
-        # Heuristic pitch periods for conditioning/vocoder. Range ~40-224.
-        # Use feature energy/variation as a rough proxy; default to 80 for voiced.
-        F = features.shape[0]
-        energy = np.mean(np.abs(features[:, : min(5, features.shape[1])]), axis=1)
-        # Normalize energy to 0..1
-        emax = float(np.max(energy)) if F else 1.0
-        if emax < 1e-6:
-            emax = 1.0
-        en = energy / emax
-        # Map to period range: higher energy -> slightly lower period (higher pitch)
-        periods = (120 - 40 * en).astype(np.int64)
-        periods = np.clip(periods, 40, 223)
+        """Derive pitch periods from decoder features using the FARGAN formula.
+
+        Reference: Opus dnn/fargan.c fargan_period() and dnn/freq.h NB_BANDS=18.
+        period = floor(0.5 + 256 / 2^(features[NB_BANDS] + 1.5)), clamped to [32,255].
+        """
+        nb_bands = 18
+        if features.shape[1] <= nb_bands:
+            return np.full((1, features.shape[0]), 80, dtype=np.int64)
+        pfeat = features[:, nb_bands].astype(np.float64)
+        periods = np.floor(0.5 + 256.0 / np.power(2.0, pfeat + 1.5)).astype(np.int64)
+        periods = np.clip(periods, 32, 255)
         return periods.reshape(1, -1)
 
     def _run_vocoder(self, features: np.ndarray, periods: np.ndarray) -> np.ndarray:
@@ -484,11 +469,13 @@ class VachikSpandaTTSEngine:
         frame_state = np.zeros((1, 164), dtype=np.float32)
 
         audio_chunks = []
+        # FARGAN uses previous frame's period for subframe synthesis, then updates.
+        last_period = int(periods[0, 0]) if F > 0 else 80
         for step in range(total_steps):
             frame_idx = step // steps_per_frame
             sub = step % steps_per_frame
             c = cond[:, frame_idx, sub * 80 : (sub + 1) * 80].astype(np.float32)
-            p = np.array([int(periods[0, frame_idx])], dtype=np.int64)
+            p = np.array([last_period], dtype=np.int64)
             outs = self.vocoder_step.run(
                 None,
                 {
@@ -503,6 +490,8 @@ class VachikSpandaTTSEngine:
             )
             excitation, memory, gru1, gru2, gru3, frame_state = outs
             audio_chunks.append(excitation.reshape(-1))
+            if sub == steps_per_frame - 1:
+                last_period = int(periods[0, frame_idx])
 
         audio = np.concatenate(audio_chunks).astype(np.float32)
         return audio
